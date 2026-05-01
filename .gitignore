@@ -4,6 +4,8 @@
 **/logs*/**
 
 *data_base/
+data/
+randopt-experiment-paper/
 
  *.pyc
  *.pth

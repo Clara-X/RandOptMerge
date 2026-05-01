@@ -1,14 +1,21 @@
 #!/bin/bash
-#SBATCH --job-name=
+#SBATCH --job-name=RandOpt
+#SBATCH --output=logs/RandOpt_%j.out
+#SBATCH --error=logs/RandOpt_%j.err
+#SBATCH -p A100
+#SBATCH --qos=normal
 #SBATCH --nodes=1
-#SBATCH --account=
 #SBATCH --ntasks-per-node=1
-#SBATCH --cpus-per-task=
+#SBATCH --cpus-per-task=8
 #SBATCH --gres=gpu:4
-#SBATCH --time=
-#SBATCH --output=
-#SBATCH --error=
-#SBATCH --environment=
+#SBATCH --mem=64G
+
+# 加载所需模块
+module load cuda/12.9.1              # 根据可用版本选择，也可用 cuda/13.0
+module load Anaconda3/2025.06
+
+source /opt/Software/Anaconda3/etc/profile.d/conda.sh
+conda activate randopt
 
 TP=1
 GPUS_PER_NODE=4
@@ -41,17 +48,19 @@ CMD="$CMD --precision $PRECISION --max_tokens $MAX_TOKENS --global_seed $SEED --
 [[ -n "$TOP_K_RATIOS" ]] && CMD="$CMD --top_k_ratios $TOP_K_RATIOS"
 [[ -n "$TEST_SAMPLES" ]] && CMD="$CMD --test_samples $TEST_SAMPLES"
 
-srun --cpu-bind=none -ul --container-writable bash -c "
-    cd /path/to/RandOpt/
-    export TRITON_CACHE_DIR=/tmp/triton_cache_\$SLURM_JOB_ID
-    export TORCH_COMPILE_CACHE_DIR=/tmp/torch_compile_cache_\$SLURM_JOB_ID
-    export VLLM_TORCH_COMPILE_CACHE_DIR=/tmp/vllm_torch_cache_\$SLURM_JOB_ID
+srun --cpu-bind=none -ul bash -c "
+    cd /data2/group_王翔/xjh/projects/RO/
+    export TRITON_CACHE_DIR=/data1/group_王翔/xjh/RO2/triton_cache_\$SLURM_JOB_ID
+    export TORCH_COMPILE_CACHE_DIR=/data1/group_王翔/xjh/RO2/torch_compile_cache_\$SLURM_JOB_ID
+    export VLLM_TORCH_COMPILE_CACHE_DIR=/data1/group_王翔/xjh/RO2/vllm_torch_cache_\$SLURM_JOB_ID
     mkdir -p \$TRITON_CACHE_DIR \$TORCH_COMPILE_CACHE_DIR \$VLLM_TORCH_COMPILE_CACHE_DIR
 
-    export HF_HOME=/path/to/huggingface/
+    export HF_HOME=/backup/group_王翔/xjh/huggingface
     mkdir -p \$HF_HOME
     export HF_TOKEN=$HF_TOKEN
 
+    export CUDA_VISIBLE_DEVICES=\$(nvidia-smi --query-gpu=index,memory.free --format=csv,noheader,nounits | sort -t, -k2 -nr | head -n $GPUS_PER_NODE | awk -F, '{print \$1}' | tr -d ' ' | paste -sd,)
+    echo \"Auto-selected free GPUs: \$CUDA_VISIBLE_DEVICES\"
     export VLLM_NO_USAGE_STATS=1
     export VLLM_DISABLE_COMPILE_SAMPLER=1
     export CUDA_DEVICE_MAX_CONNECTIONS=1
