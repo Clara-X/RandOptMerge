@@ -29,6 +29,12 @@ python3 randopt.py \
   --precision bfloat16 \
   --population_size 5000 \
   --top_k_ratios "0.04,0.01,0.05,0.1" \
+  --noise_shapes "dense,low_rank" \
+  --noise_ranks "4,8,16" \
+  --noise_seed_policy "paramwise" \
+  --noise_target "2d" \
+  --eval_ensemble false \
+  --eval_top_single 10 \
   --sigma_values "0.0005,0.001,0.002" \
   --max_tokens 1024 \
   --global_seed 42 \

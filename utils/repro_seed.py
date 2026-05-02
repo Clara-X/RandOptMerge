@@ -10,25 +10,59 @@ import json
 import torch
 from transformers import AutoModelForCausalLM, AutoTokenizer
 
+from utils.noise_utils import add_noise_to_parameter, normalize_noise_spec
 
-def perturb_model_weights(model, seed, sigma, is_negative=False):
+
+_VISUAL_PREFIXES = ("visual.", "model.visual.")
+
+
+def _should_perturb_name(name: str) -> bool:
+    """Match the vLLM worker default: skip visual encoder unless opted in."""
+    import os
+
+    if os.environ.get("PERTURB_VISUAL", "0") == "1":
+        return True
+    return not name.startswith(_VISUAL_PREFIXES)
+
+
+def load_seed_record(seeds_info_path, rank):
+    """Load one top-k record and fill noise defaults for old JSON files."""
+    with open(seeds_info_path, "r") as f:
+        seeds_info = json.load(f)
+
+    top_k_models = seeds_info["top_k_models"]
+    if rank < 1 or rank > len(top_k_models):
+        raise ValueError(f"Rank must be between 1 and {len(top_k_models)}")
+
+    model_info = dict(top_k_models[rank - 1])
+    if "sigma" not in model_info:
+        model_info["sigma"] = seeds_info["sigma"]
+
+    model_info.setdefault("is_negative", False)
+    model_info.setdefault("noise_shape", "dense")
+    model_info.setdefault("noise_rank", None)
+    model_info.setdefault("noise_target", "all")
+    model_info.setdefault("noise_seed_policy", "legacy")
+    model_info["noise_spec"] = normalize_noise_spec(model_info, default_target="all").to_dict()
+    return seeds_info, model_info
+
+
+def perturb_model_weights(model, seed, sigma, is_negative=False, noise_spec=None):
     """
     Apply perturbation to model weights using a deterministic seed.
-    
+
     Args:
         model: The model to perturb
         seed: Random seed for reproducibility
         sigma: Perturbation magnitude
         is_negative: If True, apply -noise instead of +noise (for antithetic sampling)
+        noise_spec: Optional noise-shape metadata. Old files default to dense legacy.
     """
-    rng = torch.Generator()
-    rng.manual_seed(seed)
-    sign = -1.0 if is_negative else 1.0
+    spec = normalize_noise_spec(noise_spec, default_target="all")
     with torch.no_grad():
-        for param in model.parameters():
-            if param.requires_grad:
-                noise = torch.randn(param.shape, generator=rng, dtype=param.dtype) * sigma * sign
-                param.add_(noise.to(param.device))
+        for name, param in model.named_parameters():
+            if param.requires_grad and _should_perturb_name(name):
+                add_noise_to_parameter(name, param, seed, sigma, spec, negate=is_negative, default_target="all")
 
 
 def reproduce_model(seeds_info_path, rank, output_path=None, precision="bfloat16"):
@@ -49,34 +83,20 @@ def reproduce_model(seeds_info_path, rank, output_path=None, precision="bfloat16
         perturbed_model: The reproduced perturbed model
         tokenizer: The tokenizer
     """
-    # Load seeds info
-    with open(seeds_info_path, "r") as f:
-        seeds_info = json.load(f)
-    
-    # Get the seed for the requested rank
+    seeds_info, model_info = load_seed_record(seeds_info_path, rank)
     top_k_models = seeds_info["top_k_models"]
-    if rank < 1 or rank > len(top_k_models):
-        raise ValueError(f"Rank must be between 1 and {len(top_k_models)}")
-    
-    model_info = top_k_models[rank - 1]
     seed = model_info["seed"]
-    train_reward = model_info["train_reward"]
+    train_reward = model_info.get("train_reward", 0.0)
     base_model_path = seeds_info["base_model_path"]
-    
-    # Support both old and new formats
-    # Old format: sigma is global
-    # New format: sigma is per-model
-    if "sigma" in model_info:
-        sigma = model_info["sigma"]
-        is_negative = model_info.get("is_negative", False)
-    else:
-        sigma = seeds_info["sigma"]
-        is_negative = False
-    
+    sigma = model_info["sigma"]
+    is_negative = model_info["is_negative"]
+    noise_spec = model_info["noise_spec"]
+
     print(f"\n=== Reproducing Model ===")
     print(f"Rank: {rank}/{len(top_k_models)}")
     print(f"Seed: {seed}")
     print(f"Sigma: {sigma}")
+    print(f"Noise: {noise_spec}")
     if is_negative:
         print(f"Direction: -noise (antithetic)")
     else:
@@ -96,7 +116,7 @@ def reproduce_model(seeds_info_path, rank, output_path=None, precision="bfloat16
     # Apply perturbation
     sign_str = "-noise" if is_negative else "+noise"
     print(f"Applying perturbation with seed {seed} ({sign_str})...")
-    perturb_model_weights(perturbed_model, seed, sigma, is_negative)
+    perturb_model_weights(perturbed_model, seed, sigma, is_negative, noise_spec)
     
     print(f"✓ Model successfully reproduced!")
     

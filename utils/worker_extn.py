@@ -5,6 +5,7 @@ import numpy as np
 import torch
 import os
 import inspect
+from utils.noise_utils import add_noise_to_parameter, generate_noise_like, normalize_noise_spec
 try:
     from vllm.forward_context import set_forward_context
 except ImportError:
@@ -66,34 +67,25 @@ class WorkerExtension:
         torch.manual_seed(seed)
         torch.cuda.manual_seed_all(seed)
 
-    def perturb_self_weights(self, seed, noise_scale, negate=False):
+    def perturb_self_weights(self, seed, noise_scale, negate=False, noise_spec=None):
         self._set_seed(seed)
         scale = float(noise_scale)
-        sign = -1.0 if negate else 1.0
+        spec = normalize_noise_spec(noise_spec, default_target="all")
         for name, p in self.model_runner.model.named_parameters():
-            gen = torch.Generator(device=p.device)
-            gen.manual_seed(int(seed))
-            noise = torch.randn(p.shape, dtype=p.dtype, device=p.device, generator=gen)
             if self._should_perturb(name):
-                p.data.add_(sign * scale * noise)
-            del noise
+                add_noise_to_parameter(name, p, seed, scale, spec, negate=negate, default_target="all")
         if torch.cuda.is_available():
             torch.cuda.synchronize()
         torch.cuda.empty_cache()
         return True
 
-    def restore_self_weights(self, seed, SIGMA, negate=False):
+    def restore_self_weights(self, seed, SIGMA, negate=False, noise_spec=None):
         """Undo perturbation. Must use same negate value as perturb_self_weights."""
         self._set_seed(seed)
-        sign = -1.0 if negate else 1.0  # Same sign as perturb
+        spec = normalize_noise_spec(noise_spec, default_target="all")
         for name, p in self.model_runner.model.named_parameters():
-            gen = torch.Generator(device=p.device)
-            gen.manual_seed(int(seed))
-            noise = torch.randn(p.shape, dtype=p.dtype, device=p.device, generator=gen)
             if self._should_perturb(name):
-                # Undo: subtract what we added (sign * sigma * noise)
-                p.data.add_(-sign * float(SIGMA) * noise)
-            del noise
+                add_noise_to_parameter(name, p, seed, SIGMA, spec, negate=not negate, default_target="all")
         if torch.cuda.is_available():
             torch.cuda.synchronize()
         torch.cuda.empty_cache()
@@ -185,19 +177,21 @@ class WorkerExtension:
         time.sleep(0.1)
         return True
     
-    def dump_noise_for_seed(self, seed: int, out_dir: str):
+    def dump_noise_for_seed(self, seed: int, out_dir: str, noise_spec=None):
         """
         Generate per-parameter noise using the same method as perturb/restore
         and save them to disk for determinism comparison.
         """
         os.makedirs(out_dir, exist_ok=True)
+        spec = normalize_noise_spec(noise_spec, default_target="all")
         noise_state = {}
         for name, p in self.model_runner.model.named_parameters():
-            gen = torch.Generator(device=p.device)
-            gen.manual_seed(int(seed))
-            noise = torch.randn(p.shape, dtype=p.dtype, device=p.device, generator=gen)
-            noise_state[name] = noise.detach().cpu()
-            del noise
+            if not self._should_perturb(name):
+                continue
+            noise = generate_noise_like(name, p, seed, spec, default_target="all")
+            if noise is not None:
+                noise_state[name] = noise.detach().cpu()
+                del noise
         torch.save(noise_state, os.path.join(out_dir, f"noise_seed_{int(seed)}.pt"))
         if torch.cuda.is_available():
             torch.cuda.synchronize()
@@ -221,22 +215,19 @@ class WorkerExtension:
             torch.cuda.synchronize()
         return True
     
-    def apply_perturbation(self, seed, sigma):
+    def apply_perturbation(self, seed, sigma, noise_spec=None):
         """Apply perturbation from base weights (not current weights)."""
         if not hasattr(self, '_base_weights'):
             raise RuntimeError("Must call store_base_weights first")
-        
+
         self._set_seed(seed)
+        spec = normalize_noise_spec(noise_spec, default_target="all")
         for name, p in self.model_runner.model.named_parameters():
             # Restore base weights first
             p.data.copy_(self._base_weights[name])
             # Then apply perturbation (skip visual encoder)
-            gen = torch.Generator(device=p.device)
-            gen.manual_seed(int(seed))
-            noise = torch.randn(p.shape, dtype=p.dtype, device=p.device, generator=gen)
             if self._should_perturb(name):
-                p.data.add_(float(sigma) * noise)
-            del noise
+                add_noise_to_parameter(name, p, seed, sigma, spec, default_target="all")
         if torch.cuda.is_available():
             torch.cuda.synchronize()
         torch.cuda.empty_cache()
@@ -267,9 +258,9 @@ class WorkerExtension:
         This creates a single weight-averaged model from K perturbed models.
         
         Args:
-            seeds_sigmas: List of (seed, sigma) tuples
+            seeds_sigmas: List of (seed, sigma) tuples or dicts with noise metadata
             weights: Optional list of weights for each perturbation (default: equal weights)
-        
+
         The averaged model is: W_base + sum(w_i * sigma_i * noise_i) / sum(w_i)
         """
         if not hasattr(self, '_base_weights'):
@@ -291,12 +282,20 @@ class WorkerExtension:
             if self._should_perturb(name):
                 # Accumulate weighted perturbations in float32 for precision
                 perturbation = torch.zeros_like(p.data, dtype=torch.float32)
-                
-                for (seed, sigma), weight in zip(seeds_sigmas, weights):
-                    gen = torch.Generator(device=p.device)
-                    gen.manual_seed(int(seed))
-                    noise = torch.randn(p.shape, dtype=p.dtype, device=p.device, generator=gen)
-                    
+
+                for item, weight in zip(seeds_sigmas, weights):
+                    if isinstance(item, dict):
+                        seed = item["seed"]
+                        sigma = item["sigma"]
+                        noise_spec = item
+                    else:
+                        seed, sigma = item
+                        noise_spec = None
+                    spec = normalize_noise_spec(noise_spec, default_target="all")
+                    noise = generate_noise_like(name, p, seed, spec, default_target="all")
+                    if noise is None:
+                        continue
+
                     # Convert to float32 and scale in-place
                     noise_fp32 = noise.to(torch.float32)
                     del noise  # Free original noise immediately
